@@ -15,29 +15,17 @@ venv/
 .venv/
 env/
 
-# Databases & local state
+# Recorded errors and settings
+.aidbg/
 *.db
-*.sqlite
 *.sqlite3
-aidbg.db
-.aidbg/*.db
+incident-*.md
 
-# Testing & logs
+# Tests
 .pytest_cache/
 .coverage
 htmlcov/
 *.log
-.aidbg/*.pid
-.aidbg/logs/
-incident_*_report.md
-
-# Node & Next.js
-frontend/node_modules/
-frontend/.next/
-frontend/out/
-frontend/build/
-.next/
-node_modules/
 
 # OS
 .DS_Store

@@ -1,561 +1,423 @@
-"""
-AI Black Box Debugger (AIBD) - Command Line Interface.
-Provides daemon lifecycle management (up/down), telemetry exploration, and root cause reporting.
-"""
+"""The command line: aidbg up, run, incidents, explain, fix..."""
 
 from __future__ import annotations
+
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import List, Optional
+from typing import Annotated, Any, Optional
+
 import httpx
 import typer
 import yaml
 from rich.console import Console
-from rich.panel import Panel
+from rich.markup import escape
+from rich.syntax import Syntax
 from rich.table import Table
 
-from aidbg.cli.formatters import console, format_diff, format_incidents_table, format_rca_report, format_test
+from aidbg import __version__
+from aidbg.analyzer.git import run_git
+from aidbg.server.config import FOLDER, Settings, read_config
 
-app = typer.Typer(help="AI Black Box Debugger (AIBD) - Developer Observability and RCA Platform")
+app = typer.Typer(help="Records why a program failed, explains it, and suggests a fix.", no_args_is_help=True, add_completion=False)
+console, errors = Console(), Console(stderr=True)
+AGENT = Path(__file__).resolve().parent.parent / "agent"
+Key = Annotated[str, typer.Argument(help="Incident ID, for example 1A2B3C4D")]
+Json = Annotated[bool, typer.Option("--json", help="Print JSON for other programs")]
 
-CONFIG_DIR = Path(".aidbg")
-CONFIG_FILE = CONFIG_DIR / "config.yaml"
-PID_FILE = CONFIG_DIR / "daemon.pid"
-LOGS_DIR = CONFIG_DIR / "logs"
+
+def find_project() -> Path:
+    """The folder with .aidbg, here or above, or else the root of the Git repository, or else this folder."""
+    here = Path.cwd()
+    for mark in (FOLDER, ".git"):
+        for folder in (here, *here.parents):
+            if (folder / mark).exists() and folder != Path.home():
+                return folder
+    return here
 
 
-def load_config() -> dict:
-    if CONFIG_FILE.exists():
+def fail(message: str) -> None:
+    errors.print(f"[red]{escape(message)}[/red]")
+    raise typer.Exit(1)
+
+
+def state(project: Path) -> dict:
+    try:
+        return json.loads((project / FOLDER / "server.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def server_url(project: Path) -> str:
+    if url := os.environ.get("AIDBG_URL") or read_config(project).get("server"):
+        return str(url).rstrip("/")
+    return f"http://127.0.0.1:{state(project).get('port') or Settings.load(project).port}"
+
+
+def headers(project: Path) -> dict:
+    token = Settings.load(project).token
+    return {"X-Aidbg-Token": token} if token else {}
+
+
+def call(method: str, path: str, timeout: float = 10, **kwargs: Any) -> Any:
+    project = find_project()
+    url = server_url(project)
+    try:
+        response = httpx.request(method, f"{url}/api/v1{path}", headers=headers(project), timeout=timeout, trust_env=False, **kwargs)
+    except httpx.HTTPError:
+        fail(f"No aidbg server answers at {url}. Start it with: aidbg up")
+    if response.status_code >= 400:
         try:
-            with open(CONFIG_FILE, "r") as f:
-                return yaml.safe_load(f) or {}
-        except Exception:
-            pass
+            detail = response.json()["detail"]
+        except (ValueError, KeyError, TypeError):
+            detail = f"The server answered with error {response.status_code}."
+        fail(detail if isinstance(detail, str) else json.dumps(detail))
+    return response.json() if response.content else None
+
+
+def health(url: str) -> dict | None:
+    try:
+        data = httpx.get(f"{url}/api/v1/health", timeout=1, trust_env=False).json()
+        return data if data.get("app") == "aidbg" else None
+    except (httpx.HTTPError, ValueError, AttributeError):
+        return None
+
+
+def prepare(project: Path) -> Path:
+    folder = project / FOLDER
+    folder.mkdir(mode=0o700, exist_ok=True)
+    ignore = folder / ".gitignore"
+    if not ignore.exists():
+        ignore.write_text("# Recorded errors can contain private data\n*\n!.gitignore\n!config.yaml\n")
+    return folder
+
+
+@app.command()
+def init(service: Annotated[Optional[str], typer.Option("--service", "-s", help="Name of the program")] = None) -> None:
+    """Create .aidbg/config.yaml in this project."""
+    project = find_project()
+    path = prepare(project) / "config.yaml"
+    if path.exists():
+        fail(f"{path} already exists.")
+    path.write_text(yaml.safe_dump({"service": service or project.name, "port": 8765, "ai": {"provider": "", "model": ""}}, sort_keys=False))
+    console.print(f"Created {escape(str(path))}\nNext: [bold]aidbg up[/bold], then [bold]aidbg run python app.py[/bold]")
+
+
+@app.command()
+def up(port: Annotated[Optional[int], typer.Option("--port", "-p")] = None) -> None:
+    """Start the server and the dashboard in the background."""
+    project = find_project()
+    folder = prepare(project)
+    port = port or Settings.load(project).port
+    url = f"http://127.0.0.1:{port}"
+    running = health(url)
+    if running:
+        if running["pid"] == state(project).get("pid"):
+            console.print(f"Already running: {url}")
+            return
+        fail(f"The aidbg server of another project uses port {port}. Choose another one with --port.")
+    env = {**os.environ, "AIDBG_PORT": str(port), "AIDBG_PROJECT": str(project)}
+    env.pop("AIDBG_ENDPOINT", None)
+    log_path = folder / "server.log"
+    with open(log_path, "w") as log:
+        process = subprocess.Popen([sys.executable, "-m", "aidbg.server.main"], stdout=log, stderr=log, stdin=subprocess.DEVNULL, env=env, start_new_session=True)
+    for _ in range(100):
+        time.sleep(0.1)
+        found = health(url)
+        if found and found["pid"] == process.pid:
+            (folder / "server.json").write_text(json.dumps({"pid": process.pid, "port": port}))
+            console.print(f"[green]Running:[/green] {url}\nWatch a program with [bold]aidbg run python app.py[/bold]")
+            return
+        if process.poll() is not None:
+            break
+    process.terminate()
+    fail(f"The server did not start. The reason is in {log_path}:\n" + "\n".join(log_path.read_text().splitlines()[-5:]))
+
+
+@app.command()
+def down() -> None:
+    """Stop the server of this project."""
+    project = find_project()
+    known = state(project)
+    # A process ID can belong to another program by now, so only trust what the server itself says
+    found = health(f"http://127.0.0.1:{known.get('port')}") if known else None
+    if not found or found["pid"] != known.get("pid"):
+        (project / FOLDER / "server.json").unlink(missing_ok=True)
+        console.print("Not running.")
+        return
+    os.kill(found["pid"], signal.SIGTERM)
+    for _ in range(50):
+        time.sleep(0.1)
+        if not health(f"http://127.0.0.1:{known['port']}"):
+            break
+    (project / FOLDER / "server.json").unlink(missing_ok=True)
+    console.print("Stopped.")
+
+
+@app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True, "allow_interspersed_args": False})
+def run(ctx: typer.Context, command: Annotated[str, typer.Argument(help="The program, for example python, node or ./server")]) -> None:
+    """Run a program and record its errors. The program behaves as usual."""
+    project = find_project()
+    url = server_url(project)
+    env = {**os.environ, "AIDBG_ENDPOINT": f"{url}/api/v1/ingest", "AIDBG_SERVICE": str(read_config(project).get("service") or project.name)}
+    if token := Settings.load(project).token:
+        env["AIDBG_TOKEN"] = token
+    # Both agents are always attached: a Makefile or npm script can start Python as well as Node
+    env["PYTHONPATH"] = os.pathsep.join([str(AGENT / "attach"), *filter(None, [os.environ.get("PYTHONPATH")])])
+    env["AIDBG_NODE_AGENT"] = str(AGENT / "node_agent.cjs")
+    env["NODE_OPTIONS"] = f'{os.environ.get("NODE_OPTIONS", "")} --require "{AGENT / "node_agent.cjs"}"'.strip()
+    if not health(url):
+        errors.print(f"[yellow]aidbg: no server at {url}, so errors are not recorded. Start it with: aidbg up[/yellow]")
+    started = time.time()
+    name = Path(command).name
+    knows = re.match(r"(python|node|npm|npx|yarn|pnpm|uvicorn|gunicorn|flask|pytest|django|celery|uv|poetry|make)", name)
+    try:
+        process = subprocess.Popen([command, *ctx.args], env=env, stderr=None if knows else subprocess.PIPE)
+    except OSError as error:
+        fail(f"{command} could not be started: {error.strerror}")
+    tail = b""
+    # Ctrl+C reaches the program too. Let it end by itself, and only then stop.
+    previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        if process.stderr:
+            while chunk := process.stderr.read1(65536):  # shown at once, not at the end
+                sys.stderr.buffer.write(chunk)
+                sys.stderr.buffer.flush()
+                tail = (tail + chunk)[-20_000:]
+        code = process.wait()
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    if process.stderr and code not in (0, -signal.SIGINT, -signal.SIGTERM):
+        report_crash(url, env, name, code, tail.decode(errors="replace"))
+    recorded(url, project, started)
+    raise typer.Exit(code if code >= 0 else 128 - code)
+
+
+def report_crash(url: str, env: dict, name: str, code: int, text: str) -> None:
+    """For programs without an agent: what they wrote before they ended is all there is."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    found = next((line for line in lines if re.match(r"(panic|fatal error|fatal|error|exception in thread|thread '.*' panicked|terminate called|.*\b\w+(Error|Exception)\b.*:)", line, re.I)), None)
+    reason = f"ended by signal {signal.Signals(-code).name}" if code < 0 else f"ended with code {code}"
+    event = {"error_type": "Crash" if code < 0 or found else "ExitCode", "error_message": found or (lines[-1] if lines else f"{name} {reason}"), "tags": {"service": env["AIDBG_SERVICE"], "language": name},
+             "breadcrumbs": [{"time": time.time(), "category": "output", "level": "error", "message": line[:300]} for line in lines[-30:]], "extra": {"end": reason}, "system": {"command": name, "cwd": os.getcwd()}}
+    try:
+        httpx.post(f"{url}/api/v1/ingest", json=event, headers={"X-Aidbg-Token": env.get("AIDBG_TOKEN", "")}, timeout=3, trust_env=False)
+    except httpx.HTTPError:
+        pass
+
+
+def recorded(url: str, project: Path, since: float) -> None:
+    try:
+        rows = httpx.get(f"{url}/api/v1/incidents", headers=headers(project), timeout=2, trust_env=False).json()
+        for row in [r for r in rows if r["last_seen"] >= since][:5]:
+            errors.print(f"[yellow]aidbg recorded {escape(row['error_type'])}:[/yellow] aidbg explain {row['id']}")
+    except (httpx.HTTPError, ValueError, KeyError, TypeError):
+        pass
+
+
+def ago(moment: float) -> str:
+    seconds = time.time() - moment
+    for size, unit in ((86400, "d"), (3600, "h"), (60, "min")):
+        if seconds >= size:
+            return f"{int(seconds // size)} {unit} ago"
+    return "just now"
+
+
+@app.command()
+def incidents(status: Annotated[Optional[str], typer.Option(help="open, resolved or ignored")] = "open", all_: Annotated[bool, typer.Option("--all", "-a")] = False,
+              severity: Annotated[Optional[str], typer.Option("--severity", "-s")] = None, search: Annotated[Optional[str], typer.Option("--search")] = None, json_output: Json = False) -> None:
+    """List recorded problems. Equal errors count as one."""
+    rows = call("GET", "/incidents", params={k: v for k, v in {"status": None if all_ else status, "severity": severity, "search": search}.items() if v})
+    if json_output:
+        print(json.dumps(rows, indent=2))
+        return
+    if not rows:
+        console.print("Nothing recorded.")
+        return
+    table = Table("ID", "Error", "Where", "Count", "Severity", "Last", box=None, header_style="dim")
+    for r in rows:
+        style = {"critical": "bold red", "high": "red", "medium": "yellow"}.get(r["severity"], "")
+        table.add_row(r["id"], escape(r["error_type"]), escape("/".join(r["place"].split("/")[-2:])), str(r["count"]), f"[{style}]{r['severity']}[/{style}]" if style else r["severity"], ago(r["last_seen"]))
+    console.print(table)
+
+
+def load(key: str) -> dict:
+    incident = call("GET", f"/incidents/{key}")
+    for _ in range(20):  # a new problem is explained within a moment
+        if incident["explanation"]:
+            return incident
+        time.sleep(0.2)
+        incident = call("GET", f"/incidents/{key}")
+    fail("The explanation is not ready yet. Try again in a moment.")
     return {}
 
 
-def get_backend_url() -> str:
-    cfg = load_config()
-    return cfg.get("backend_url", "http://127.0.0.1:8765")
+BASIS = {"confirmed": "[green]confirmed by the recorded values[/green]", "likely": "[yellow]likely, but not proven[/yellow]", "unknown": "[red]cause unknown[/red]"}
 
 
 @app.command()
-def init(
-    service: str = typer.Option("demo-service", "--service", "-s", help="Application service name"),
-    backend_url: str = typer.Option("http://127.0.0.1:8765", "--backend", "-b", help="AIBD Backend URL"),
-    supabase_url: Optional[str] = typer.Option(None, "--supabase-url", help="Supabase Project URL"),
-    supabase_key: Optional[str] = typer.Option(None, "--supabase-key", help="Supabase Anon/Service Key"),
-):
-    """Initialize AIBD configuration in the current project directory."""
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    config_data = {
-        "service_name": service,
-        "backend_url": backend_url,
-        "environment": "development",
-        "redaction": {
-            "enabled": True,
-            "patterns": ["password", "token", "secret", "cookie", "api_key"]
-        },
-        "supabase": {
-            "url": supabase_url or "",
-            "key": supabase_key or "",
-            "db_url": ""
-        },
-        "ai": {
-            "provider": "fallback"
-        }
-    }
-    with open(CONFIG_FILE, "w") as f:
-        yaml.dump(config_data, f, default_flow_style=False)
-
-    console.print(Panel(
-        f"[bold green]Initialized AIBD configuration at {CONFIG_FILE}[/bold green]\n\n"
-        f"Service: [cyan]{service}[/cyan]\n"
-        f"Backend: [cyan]{backend_url}[/cyan]\n\n"
-        f"Start platform with: [bold yellow]aidbg up[/bold yellow]\n"
-        f"Run your app with: [bold yellow]aidbg run <your-command>[/bold yellow]",
-        title="[bold cyan]AIBD Ready[/bold cyan]"
-    ))
-
-
-@app.command()
-def up(
-    port: int = typer.Option(8765, "--port", "-p", help="Backend API port"),
-    dashboard_port: int = typer.Option(3000, "--dashboard-port", "-d", help="Web Dashboard port"),
-):
-    """Start AIBD Backend and Web Dashboard in the background."""
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    LOGS_DIR.mkdir(parents=True, exist_ok=True)
-
-    # Check if already running
-    if PID_FILE.exists():
-        try:
-            with open(PID_FILE, "r") as f:
-                pids = json.load(f)
-            backend_pid = pids.get("backend")
-            if backend_pid and os.path.exists(f"/proc/{backend_pid}"):
-                console.print("[yellow]AIBD is already running in background.[/yellow]")
-                status()
-                return
-        except Exception:
-            pass
-
-    backend_log = open(LOGS_DIR / "backend.log", "a")
-    frontend_log = open(LOGS_DIR / "frontend.log", "a")
-
-    console.print("[dim]Starting AIBD Backend Server...[/dim]")
-    backend_env = os.environ.copy()
-    backend_env["AIDBG_PORT"] = str(port)
-    backend_proc = subprocess.Popen(
-        [sys.executable, "-m", "aidbg.backend.main"],
-        stdout=backend_log,
-        stderr=backend_log,
-        env=backend_env,
-        start_new_session=True
-    )
-
-    frontend_proc = None
-    frontend_dir = Path("frontend")
-    if frontend_dir.exists() and (frontend_dir / "package.json").exists():
-        console.print("[dim]Starting Web Dashboard...[/dim]")
-        cmd = ["npm", "start"] if (frontend_dir / ".next").exists() else ["npm", "run", "dev"]
-        frontend_proc = subprocess.Popen(
-            cmd,
-            cwd=str(frontend_dir),
-            stdout=frontend_log,
-            stderr=frontend_log,
-            start_new_session=True
-        )
-
-    # Save PIDs
-    with open(PID_FILE, "w") as f:
-        json.dump({
-            "backend": backend_proc.pid,
-            "frontend": frontend_proc.pid if frontend_proc else None,
-            "backend_port": port,
-            "dashboard_port": dashboard_port
-        }, f)
-
-    # Poll health check
-    backend_url = f"http://127.0.0.1:{port}"
-    healthy = False
-    for _ in range(25):
-        time.sleep(0.4)
-        try:
-            with httpx.Client(timeout=1.0) as client:
-                res = client.get(f"{backend_url}/api/v1/health")
-                if res.status_code == 200:
-                    healthy = True
-                    db_info = res.json().get("database_type", "Database Connected")
-                    break
-        except Exception:
-            pass
-
-    if healthy:
-        console.print(Panel(
-            f"[bold green]🚀 AIBD Observability Platform is Running![/bold green]\n\n"
-            f"• [bold]Web Dashboard:[/bold]  [cyan]http://localhost:{dashboard_port}[/cyan]\n"
-            f"• [bold]Backend API:[/bold]    [cyan]{backend_url}[/cyan]\n"
-            f"• [bold]Database:[/bold]       [green]{db_info}[/green]\n\n"
-            f"[dim]To observe your app:  [/dim][bold yellow]aidbg run <your-command>[/bold yellow]\n"
-            f"[dim]To stop platform:     [/dim][bold red]aidbg down[/bold red]",
-            title="[bold cyan]AI Black Box Debugger[/bold cyan]"
-        ))
-    else:
-        console.print("[yellow]AIBD started. Verifying backend initialization...[/yellow]")
-        console.print(f"[dim]Logs available at: {LOGS_DIR}/backend.log[/dim]")
-
-
-@app.command()
-def down():
-    """Stop all background AIBD services (Backend and Web Dashboard)."""
-    stopped_any = False
-    if PID_FILE.exists():
-        try:
-            with open(PID_FILE, "r") as f:
-                pids = json.load(f)
-            for name, pid in pids.items():
-                if pid and isinstance(pid, int):
-                    try:
-                        os.kill(pid, signal.SIGTERM)
-                        stopped_any = True
-                    except (ProcessLookupError, OSError):
-                        pass
-        except Exception:
-            pass
-        finally:
-            PID_FILE.unlink(missing_ok=True)
-
-    # Free ports if lingering
-    subprocess.run(["fuser", "-k", "8765/tcp", "3000/tcp"], capture_output=True)
-    console.print("[bold green]✓ All AIBD services stopped cleanly.[/bold green]")
-
-
-@app.command()
-def status():
-    """Check AIBD connection, database health, and recent incidents."""
-    backend_url = get_backend_url()
-    try:
-        with httpx.Client(timeout=2.5) as client:
-            resp = client.get(f"{backend_url}/api/v1/health")
-            if resp.status_code == 200:
-                data = resp.json()
-                console.print(f"[bold green]✓ AIBD Backend is active[/bold green] ({backend_url})")
-                console.print(f"  Database: [cyan]{data.get('database_type', 'SQLite')}[/cyan] ({data.get('database')})")
-                console.print(f"  AI Provider: [cyan]{data.get('ai_provider')}[/cyan]")
-                console.print(f"  Web Dashboard: [cyan]http://localhost:3000[/cyan]")
-            else:
-                console.print(f"[bold red]Backend returned HTTP {resp.status_code}[/bold red]")
-    except Exception:
-        console.print(f"[bold red]✗ AIBD Backend is not running at {backend_url}[/bold red]")
-        console.print("  Start with: [bold yellow]aidbg up[/bold yellow]")
-
-
-@app.command(
-    context_settings={"allow_extra_args": True, "ignore_unknown_options": True}
-)
-def run(
-    ctx: typer.Context,
-    command: str = typer.Argument(..., help="The executable to run (e.g. node, python, go, cargo, npm)"),
-):
-    """Run any application (Node.js, Python, Go, Rust, Java, etc.) with AIBD automatic error capture enabled."""
-    cmd = [command] + ctx.args
-    backend_url = get_backend_url()
-    cfg = load_config()
-    service_name = cfg.get("service_name", "app")
-
-    env = os.environ.copy()
-    env["AIDBG_ENDPOINT"] = f"{backend_url}/api/v1/incidents/ingest"
-    env["AIDBG_SERVICE"] = service_name
-
-    binary = Path(command).name.lower()
-    is_node = binary in ["node", "nodejs", "npm", "npx", "yarn", "pnpm", "bun", "deno"]
-    is_python = binary in ["python", "python3", "uvicorn", "gunicorn", "pytest", "flask", "django-admin"]
-
-    # 1. Node.js / JavaScript / TypeScript runtime
-    if is_node:
-        import aidbg.agent
-        agent_file = getattr(aidbg.agent, "__file__", None)
-        if agent_file:
-            node_agent_path = Path(agent_file).parent / "node_agent.cjs"
-        elif hasattr(aidbg.agent, "__path__"):
-            node_agent_path = Path(list(aidbg.agent.__path__)[0]) / "node_agent.cjs"
-        else:
-            node_agent_path = Path(__file__).resolve().parent.parent / "agent" / "node_agent.cjs"
-
-        if node_agent_path.exists():
-            existing_node_opts = env.get("NODE_OPTIONS", "")
-            env["NODE_OPTIONS"] = f"--require {node_agent_path.resolve()} {existing_node_opts}".strip()
-            console.print(f"[bold green]✓[/bold green] [dim]aidbg Node.js agent attached -> observing: {' '.join(cmd)}[/dim]")
-        else:
-            console.print(f"[dim]aidbg supervisor active -> observing: {' '.join(cmd)}[/dim]")
-
-        try:
-            proc = subprocess.run(cmd, env=env)
-            sys.exit(proc.returncode)
-        except KeyboardInterrupt:
-            console.print("\n[dim]Process terminated by user[/dim]")
-            sys.exit(0)
-
-    # 2. Python runtime
-    elif is_python:
-        env["PYTHONPATH"] = f"{os.getcwd()}:{env.get('PYTHONPATH', '')}"
-        console.print(f"[bold green]✓[/bold green] [dim]aidbg Python agent attached -> observing: {' '.join(cmd)}[/dim]")
-        try:
-            proc = subprocess.run(cmd, env=env)
-            sys.exit(proc.returncode)
-        except KeyboardInterrupt:
-            console.print("\n[dim]Process terminated by user[/dim]")
-            sys.exit(0)
-
-    # 3. Universal Process Supervisor for ALL other languages (Go, Rust, C++, Java, Ruby, PHP)
-    else:
-        console.print(f"[bold green]✓[/bold green] [dim]aidbg Universal Process Supervisor active ({binary}) -> observing: {' '.join(cmd)}[/dim]")
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                env=env,
-                stderr=subprocess.PIPE,
-                stdout=None,
-                text=True
-            )
-            _, stderr_output = proc.communicate()
-            if stderr_output:
-                sys.stderr.write(stderr_output)
-
-            if proc.returncode != 0 and stderr_output and stderr_output.strip():
-                lines = [l.strip() for l in stderr_output.strip().splitlines() if l.strip()]
-                error_type = f"{binary.capitalize()}Crash"
-                error_message = lines[-1] if lines else f"Process exited with code {proc.returncode}"
-
-                for line in lines:
-                    if any(w in line.lower() for w in ["panic:", "error:", "exception:", "fatal:", "segmentation fault"]):
-                        error_message = line
-                        if ":" in line:
-                            error_type = line.split(":", 1)[0].strip()
-                        break
-
-                try:
-                    with httpx.Client(timeout=3.0) as client:
-                        client.post(
-                            f"{backend_url}/api/v1/incidents/ingest",
-                            json={
-                                "error_type": error_type,
-                                "error_message": error_message,
-                                "frames": [{"filename": command, "lineno": 1, "function": "main", "code_line": stderr_output[:500]}],
-                                "culprit": f"{command}:1",
-                                "tags": {
-                                    "service": service_name,
-                                    "language": binary,
-                                    "exit_code": proc.returncode
-                                },
-                                "breadcrumbs": [{"timestamp": time.time(), "category": "process", "level": "error", "message": f"Exited with code {proc.returncode}"}],
-                                "timestamp": time.time()
-                            }
-                        )
-                        console.print(f"\n[bold yellow]⚡ aidbg captured crash ({error_type}) -> logged to AIBD Dashboard[/bold yellow]")
-                except Exception:
-                    pass
-
-            sys.exit(proc.returncode)
-        except KeyboardInterrupt:
-            console.print("\n[dim]Process terminated by user[/dim]")
-            sys.exit(0)
-
-
-@app.command()
-def incidents(
-    severity: Optional[str] = typer.Option(None, "--severity", "-s", help="Filter by severity (CRITICAL, HIGH, MEDIUM, LOW)"),
-    status: Optional[str] = typer.Option(None, "--status", help="Filter by status (open, resolved)"),
-    json_output: bool = typer.Option(False, "--json", help="Output raw JSON"),
-):
-    """List deduplicated incidents captured by AIBD."""
-    backend_url = get_backend_url()
-    try:
-        with httpx.Client(timeout=3.0) as client:
-            params = {}
-            if severity:
-                params["severity"] = severity
-            if status:
-                params["status"] = status
-            resp = client.get(f"{backend_url}/api/v1/incidents", params=params)
-            resp.raise_for_status()
-            data = resp.json()
-
-            if json_output:
-                print(json.dumps(data, indent=2))
-                return
-
-            if not data:
-                console.print("[dim]No incidents detected yet. Run your app and trigger an error to observe.[/dim]")
-                return
-
-            table = format_incidents_table(data)
-            console.print(table)
-    except Exception as e:
-        console.print(f"[bold red]Failed to fetch incidents:[/bold red] {e}")
-
-
-@app.command()
-def explain(
-    incident_id: str = typer.Argument(..., help="6-character incident ID (e.g. A8F083)"),
-    json_output: bool = typer.Option(False, "--json", help="Output raw JSON"),
-):
-    """Explain root cause, causal graph, and evidence for an incident."""
-    backend_url = get_backend_url()
-    try:
-        with httpx.Client(timeout=10.0) as client:
-            resp = client.get(f"{backend_url}/api/v1/incidents/{incident_id.upper()}/explain")
-            if resp.status_code == 404:
-                console.print(f"[bold red]Incident {incident_id} not found.[/bold red]")
-                return
-            resp.raise_for_status()
-            data = resp.json()
-
-            if json_output:
-                print(json.dumps(data, indent=2))
-                return
-
-            format_rca_report(data)
-    except Exception as e:
-        console.print(f"[bold red]Failed to explain incident:[/bold red] {e}")
-
-
-@app.command()
-def fix(
-    incident_id: str = typer.Argument(..., help="6-character incident ID (e.g. A8F083)"),
-    branch: bool = typer.Option(False, "--branch", "-b", help="Create a Git branch for the fix"),
-):
-    """View proposed fix patch, diff, and generated test suite."""
-    backend_url = get_backend_url()
-    try:
-        with httpx.Client(timeout=5.0) as client:
-            resp = client.get(f"{backend_url}/api/v1/incidents/{incident_id.upper()}/fix")
-            if resp.status_code == 404:
-                console.print(f"[bold red]Incident {incident_id} not found.[/bold red]")
-                return
-            data = resp.json()
-
-            console.print(f"\n[bold green]PROPOSED FIX FOR {incident_id.upper()}[/bold green]\n")
-            patch = data.get("proposed_patch")
-            if patch:
-                console.print(Panel(format_diff(patch), title="[bold cyan]PROPOSED PATCH DIFF[/bold cyan]"))
-            else:
-                console.print("[dim]No diff generated.[/dim]")
-
-            test_code = data.get("generated_test")
-            if test_code:
-                console.print(Panel(format_test(test_code), title="[bold cyan]GENERATED REGRESSION TEST[/bold cyan]"))
-
-            if branch:
-                b_resp = client.post(f"{backend_url}/api/v1/incidents/{incident_id.upper()}/branch")
-                b_data = b_resp.json()
-                if b_data.get("status") == "success":
-                    console.print(f"[bold green]✓ Created git branch:[/bold green] [cyan]{b_data.get('branch')}[/cyan]")
-                else:
-                    console.print(f"[yellow]Branch notice:[/yellow] {b_data.get('detail')}")
-
-    except Exception as e:
-        console.print(f"[bold red]Failed to get fix:[/bold red] {e}")
-
-
-@app.command()
-def export(
-    incident_id: str = typer.Argument(..., help="6-character incident ID (e.g. A8F083)"),
-    output_file: Optional[str] = typer.Option(None, "--output", "-o", help="Output file path (.md or .json)"),
-):
-    """Export complete incident postmortem and fix report to Markdown or JSON."""
-    backend_url = get_backend_url()
-    try:
-        with httpx.Client(timeout=5.0) as client:
-            exp_resp = client.get(f"{backend_url}/api/v1/incidents/{incident_id.upper()}/explain")
-            if exp_resp.status_code == 404:
-                console.print(f"[bold red]Incident {incident_id} not found.[/bold red]")
-                return
-            exp_data = exp_resp.json()
-
-            fix_resp = client.get(f"{backend_url}/api/v1/incidents/{incident_id.upper()}/fix")
-            fix_data = fix_resp.json() if fix_resp.status_code == 200 else {}
-
-        target_path = Path(output_file) if output_file else Path(f"incident_{incident_id.upper()}_report.md")
-
-        if target_path.suffix.lower() == ".json":
-            combined = {**exp_data, **fix_data}
-            with open(target_path, "w") as f:
-                json.dump(combined, f, indent=2)
-        else:
-            md_content = f"""# Incident Postmortem: {exp_data.get('id')} ({exp_data.get('error_type')})
-
-- **Severity:** {exp_data.get('severity', 'HIGH')}
-- **Service:** {exp_data.get('service', 'default')}
-- **Culprit:** `{exp_data.get('culprit', 'unknown')}`
-- **Occurrences:** {exp_data.get('occurrences', 1)}
-- **Confidence:** {int((exp_data.get('confidence') or 0.85) * 100)}%
-
-## Root Cause Analysis
-{exp_data.get('root_cause', 'N/A')}
-
-## Confirmed Evidence
-{chr(10).join(f"- {e}" for e in (exp_data.get('evidence') or []))}
-
-## Suggested Action
-{exp_data.get('suggested_fix', 'N/A')}
-
-## Proposed Git Patch Diff
-```diff
-{fix_data.get('proposed_patch', '# No patch generated')}
-```
-
-## Generated Regression Test
-```python
-{fix_data.get('generated_test', '# No test generated')}
-```
-"""
-            with open(target_path, "w") as f:
-                f.write(md_content)
-
-        console.print(f"[bold green]✓ Exported report to:[/bold green] [cyan]{target_path}[/cyan]")
-    except Exception as e:
-        console.print(f"[bold red]Failed to export incident:[/bold red] {e}")
-
-
-@app.command()
-def logs(incident_id: str = typer.Argument(..., help="Incident ID")):
-    """View breadcrumbs leading up to an incident."""
-    backend_url = get_backend_url()
-    try:
-        with httpx.Client(timeout=3.0) as client:
-            resp = client.get(f"{backend_url}/api/v1/incidents/{incident_id.upper()}/logs")
-            logs_data = resp.json()
-            if not logs_data:
-                console.print("[dim]No logs recorded for this incident.[/dim]")
-                return
-            console.print(f"[bold cyan]Logs for Incident {incident_id.upper()}:[/bold cyan]")
-            for entry in logs_data:
-                lvl = entry.get("level", "info").upper()
-                msg = entry.get("message", "")
-                cat = entry.get("category", "")
-                console.print(f"  [dim]{cat}[/dim] [{lvl}] {msg}")
-    except Exception as e:
-        console.print(f"[bold red]Error fetching logs:[/bold red] {e}")
-
-
-@app.command()
-def trace(incident_id: str = typer.Argument(..., help="Incident ID")):
-    """View execution trace and stack frames for an incident."""
-    backend_url = get_backend_url()
-    try:
-        with httpx.Client(timeout=3.0) as client:
-            resp = client.get(f"{backend_url}/api/v1/incidents/{incident_id.upper()}/trace")
-            trace_data = resp.json()
-            frames = trace_data.get("frames", [])
-            if not frames:
-                console.print("[dim]No stack trace recorded for this incident.[/dim]")
-                return
-
-            console.print(f"[bold cyan]Stack Trace for Incident {incident_id.upper()}:[/bold cyan]")
-            for f in frames:
-                fn = f.get("filename", "")
-                line = f.get("lineno", 0)
-                func = f.get("function", "")
-                code = f.get("code_line", "")
-                console.print(f"  [dim]{fn}:{line}[/dim] in [bold]{func}[/bold]")
-                if code:
-                    console.print(f"    [yellow]{code}[/yellow]")
-    except Exception as e:
-        console.print(f"[bold red]Error fetching trace:[/bold red] {e}")
-
-
-@app.command()
-def doctor():
-    """Run diagnostics on environment, database, and backend connectivity."""
-    backend_url = get_backend_url()
-    console.print(Panel("[bold cyan]AI Black Box Debugger - System Diagnostics[/bold cyan]"))
-    try:
-        with httpx.Client(timeout=3.0) as client:
-            resp = client.get(f"{backend_url}/api/v1/doctor")
-            checks = resp.json().get("checks", [])
-            for c in checks:
-                icon = "[green]✓ PASS[/green]" if c["status"] == "pass" else "[red]✗ FAIL[/red]"
-                console.print(f"  {icon} [bold]{c['name']}[/bold]: {c['details']}")
-    except Exception:
-        console.print("  [red]✗ FAIL[/red] [bold]Backend Connection[/bold]: Backend not reachable at " + backend_url)
-        console.print("  [dim]Tip: Start the backend with 'aidbg up'[/dim]")
-
-
-@app.command()
-def config():
-    """View current local configuration."""
-    cfg = load_config()
-    if not cfg:
-        console.print("[dim]No local config found. Run 'aidbg init' to create one.[/dim]")
+def explain(key: Key, ai: Annotated[bool, typer.Option("--ai", help="Also ask the configured AI model")] = False, json_output: Json = False) -> None:
+    """Explain the cause of a problem."""
+    incident = load(key)
+    if ai:
+        incident["opinion"] = call("POST", f"/incidents/{key}/ask", timeout=130)
+    if json_output:
+        print(json.dumps(incident, indent=2))
         return
-    console.print(Panel(yaml.dump(cfg, default_flow_style=False), title="[bold cyan].aidbg/config.yaml[/bold cyan]"))
+    e = incident["explanation"]
+    console.print(f"\n[bold]{escape(incident['error_type'])}[/bold] in {escape(e['place'])}  [dim]{incident['id']}, {incident['count']} times, last {ago(incident['last_seen'])}[/dim]\n")
+    console.print(f"{escape(e['summary'])}\n[dim]Basis:[/dim] {BASIS[e['basis']]}\n")
+    for n, step in enumerate(e["steps"], 1):
+        console.print(f"  {n}. {escape(step['text'])}" + (f" [dim](line {step['line']})[/dim]" if step.get("line") else ""))
+        if step.get("code"):
+            console.print(f"     [cyan]{escape(step['code'])}[/cyan]")
+    console.print("\n[bold]Known facts[/bold]")
+    for fact in e["facts"]:
+        console.print(f"  - {escape(fact)}")
+    console.print(f"\n[bold]What to do[/bold]\n  {escape(e['suggestion'])}")
+    if e["patch"]:
+        console.print(f"\nThere is a patch: [bold]aidbg fix {incident['id']}[/bold]")
+    if o := incident["opinion"]:
+        console.print(f"\n[bold]Opinion of {escape(o['model'])}[/bold] [dim](certainty: {o['certainty']})[/dim]\n  {escape(o['summary'])}\n  {escape(o['suggestion'])}")
+
+
+@app.command()
+def fix(key: Key, apply: Annotated[bool, typer.Option("--apply", help="Change the files")] = False, branch: Annotated[bool, typer.Option("--branch", "-b", help="Apply on a new Git branch")] = False,
+        ai: Annotated[bool, typer.Option("--ai", help="Use the patch of the AI model")] = False) -> None:
+    """Show the suggested patch and test, and apply the patch if you want."""
+    incident = load(key)
+    project = find_project()
+    source = (incident["opinion"] or {}) if ai else incident["explanation"]
+    patch = source.get("patch")
+    if not patch:
+        fail("The AI model has not suggested a patch that fits. Ask it with: aidbg explain --ai" if ai else "There is no safe automatic patch for this problem. See: aidbg explain " + key)
+    console.print(Syntax(patch, "diff", background_color="default"))
+    if source.get("patch_note"):
+        console.print(f"[yellow]Check before you use it:[/yellow] {escape(source['patch_note'])}")
+    if test := incident["explanation"].get("test"):
+        console.print("\n[bold]A test that repeats the failing call[/bold]")
+        console.print(Syntax(test, "python", background_color="default"))
+    if not (apply or branch):
+        console.print(f"\nApply it with [bold]aidbg fix {incident['id']} --apply[/bold], or on a new branch with [bold]--branch[/bold].")
+        return
+    if run_git(project, "apply", "--check", "-", stdin=patch).returncode:
+        fail("The patch does not fit any more, because the file has changed. Trigger the error again for a new one.")
+    if branch:
+        name = f"fix/{incident['error_type'].lower()}-{incident['id'].lower()}"
+        made = run_git(project, "switch", "-c", name)
+        if made.returncode:
+            fail(f"The branch could not be created: {made.stderr.strip()}")
+        console.print(f"New branch: {name}")
+    done = run_git(project, "apply", "-", stdin=patch)
+    if done.returncode:
+        fail(done.stderr.strip())
+    console.print("[green]Applied.[/green] Nothing is committed: check it with git diff.")
+
+
+def _status(key: str, status: str) -> None:
+    call("PATCH", f"/incidents/{key}", json={"status": status})
+    console.print(f"{key.upper()} is now {status}.")
+
+
+@app.command()
+def resolve(key: Key) -> None:
+    """Mark a problem as solved. It opens again if the error comes back."""
+    _status(key, "resolved")
+
+
+@app.command()
+def ignore(key: Key) -> None:
+    """Hide a problem. It is still counted."""
+    _status(key, "ignored")
+
+
+@app.command("open")
+def reopen(key: Key) -> None:
+    """Open a solved or ignored problem again."""
+    _status(key, "open")
+
+
+@app.command()
+def trace(key: Key, all_: Annotated[bool, typer.Option("--all", "-a", help="Also the frames of libraries")] = False) -> None:
+    """Show the calls and the recorded values."""
+    frames = (load(key)["event"] or {}).get("frames", [])
+    for f in frames:
+        if not (f["own"] or all_):
+            continue
+        console.print(f"[bold]{escape(f['function'])}[/bold] [dim]{escape(f['filename'])}:{f['lineno']}[/dim]\n  [cyan]{escape(f['code'])}[/cyan]", soft_wrap=True)
+        for name, value in (f.get("locals") or {}).items():
+            console.print(f"    {escape(name)} = {escape(json.dumps(value, ensure_ascii=False)[:200])}", soft_wrap=True)
+
+
+@app.command()
+def logs(key: Key) -> None:
+    """Show what happened before the error."""
+    crumbs = (load(key)["event"] or {}).get("breadcrumbs", [])
+    if not crumbs:
+        console.print("Nothing was recorded before the error.")
+    for c in crumbs:
+        moment = time.strftime("%H:%M:%S", time.localtime(c.get("time") or 0))
+        console.print(f"[dim]{moment} {escape(str(c.get('category', '')))}[/dim] {escape(str(c.get('message', '')))}", soft_wrap=True)
+
+
+def markdown(incident: dict) -> str:
+    e, o = incident["explanation"], incident["opinion"]
+
+    def block(kind: str, text: str) -> str:
+        fence = "`" * max(3, max((len(m) for m in re.findall(r"`+", text)), default=0) + 1)
+        return f"{fence}{kind}\n{text.rstrip()}\n{fence}\n"
+    when = lambda t: time.strftime("%Y-%m-%d %H:%M", time.localtime(t))  # noqa: E731
+    parts = [f"# {incident['error_type']} in {e['place']}\n", f"| | |\n|---|---|\n| Incident | {incident['id']} |\n| Service | {incident['service']} |\n| Severity | {incident['severity']} |\n| Status | {incident['status']} |\n| Seen | {incident['count']} times, from {when(incident['first_seen'])} to {when(incident['last_seen'])} |\n",
+             f"## Cause\n\n{e['summary']}\n\nBasis: {e['basis']}\n", "## Course of events\n\n" + "\n".join(f"{n}. {s['text']}" + (f" (line {s['line']})" if s.get("line") else "") for n, s in enumerate(e["steps"], 1)) + "\n",
+             "## Facts\n\n" + "\n".join(f"- {f}" for f in e["facts"]) + "\n", f"## What to do\n\n{e['suggestion']}\n"]
+    if e["patch"]:
+        parts.append(f"## Suggested patch\n\n{e['patch_note']}\n\n" + block("diff", e["patch"]))
+    if e["test"]:
+        parts.append("## Test\n\n" + block("python", e["test"]))
+    if o:
+        parts.append(f"## Opinion of {o['model']}\n\nCertainty: {o['certainty']}\n\n{o['summary']}\n\n{o['suggestion']}\n")
+    if incident["note"]:
+        parts.append(f"## Notes\n\n{incident['note']}\n")
+    return "\n".join(parts)
+
+
+@app.command()
+def export(key: Key, output: Annotated[Optional[Path], typer.Option("--output", "-o", help="A .md or .json file")] = None) -> None:
+    """Write a report about a problem."""
+    incident = load(key)
+    path = output or Path(f"incident-{incident['id']}.md")
+    path.write_text(json.dumps(incident, indent=2) if path.suffix == ".json" else markdown(incident), encoding="utf-8")
+    console.print(f"Written: {escape(str(path))}")
+
+
+@app.command()
+def status() -> None:
+    """Show whether the server runs, and what is open."""
+    project = find_project()
+    url = server_url(project)
+    if not health(url):
+        console.print(f"Not running ({url}). Start it with [bold]aidbg up[/bold].")
+        raise typer.Exit(1)
+    o = call("GET", "/overview")
+    console.print(f"[green]Running:[/green] {url}\nProject {escape(o['project'])}: {o['open']} open, {o['critical']} critical, {o['resolved']} resolved, {sum(o['day'])} errors in 24 hours")
+
+
+@app.command()
+def doctor() -> None:
+    """Check the setup."""
+    for check in call("GET", "/doctor")["checks"]:
+        console.print(f"{'[green]ok[/green]' if check['ok'] else '[yellow]--[/yellow]'}  {check['name']}: {escape(check['details'])}")
+
+
+@app.command()
+def version() -> None:
+    """Show the version."""
+    console.print(__version__)
 
 
 if __name__ == "__main__":

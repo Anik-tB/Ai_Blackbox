@@ -1,72 +1,24 @@
-# AIBD Buggy Demo Application (10-Minute Walkthrough)
+# Buggy demo
 
-This example demonstrates how **AI Black Box Debugger (AIBD)** detects, reconstructs, explains, and fixes application failures in real-time.
+A small shop API with five mistakes.
 
-## 5 Realistic Bug Scenarios Included
-
-1. **Bug 1: NULL User Exception (`POST /api/login`)**
-   - Attempting login for a non-existent user returns `None`, resulting in `AttributeError: 'NoneType' object has no attribute 'password'`.
-2. **Bug 2: Connection Pool Exhaustion (`POST /api/reports/heavy`)**
-   - High concurrency rapidly exhausts the database connection pool, triggering timeouts.
-3. **Bug 3: Concurrency Race Condition (`POST /api/wallet/transfer`)**
-   - Unlocked balance transfer allows concurrent double-spending.
-4. **Bug 4: Illegal API State Transition (`POST /api/orders/{id}/refund`)**
-   - Attempting to refund an already refunded order raises an unhandled transition error.
-5. **Bug 5: Slow Database Query Timeout (`GET /api/analytics/summary`)**
-   - Unindexed full table scan exceeding the 1000ms deadline.
-
----
-
-## 5-Minute Quickstart
-
-### 1. Start the AIBD Backend Ingestion Server
-In terminal 1:
 ```bash
-python3 -m aidbg.backend.main
-```
-*(Runs on `http://127.0.0.1:8765` with Supabase or automatic local SQLite fallback)*
-
-### 2. Run the Buggy Application with AIBD
-In terminal 2:
-```bash
+pip install -e .                  # in the root of this repository
 cd examples/buggy_app
-aidbg init --service "payment-auth-service"
-aidbg run python3 -m uvicorn app:app --port 8000
+aidbg up
+aidbg run python app.py
 ```
 
-### 3. Trigger Bug 1 (NULL User Lookup)
-In terminal 3:
-```bash
-curl -X POST http://127.0.0.1:8000/api/login \
-  -H "Content-Type: application/json" \
-  -d '{"username": "ghost_user", "password": "secret_password"}'
-```
-*Notice: Even though the endpoint fails with HTTP 500, the application never crashes, and sensitive passwords are automatically redacted.*
+In a second terminal:
 
-### 4. Inspect Incidents via CLI
-```bash
-aidbg incidents
-```
-Output:
-```text
-ID       ERROR                    COUNT    SEVERITY    SERVICE
-─────────────────────────────────────────────────────────────────────────────
-B81DA2   AttributeError           1        HIGH        payment-auth-ser
-```
+| Mistake | Request |
+|---|---|
+| A user that does not exist is used | `curl -X POST localhost:8000/api/login -H 'Content-Type: application/json' -d '{"username":"ghost","password":"x"}'` |
+| Too many connections at once | `for i in 1 2 3 4; do curl -X POST localhost:8000/api/reports/heavy & done` |
+| An order is refunded twice | `curl -X POST localhost:8000/api/orders/ord_102/refund` |
+| A slow query | `curl localhost:8000/api/analytics/summary` |
+| Two transfers at the same time lose money | `for i in 1 2; do curl -X POST localhost:8000/api/wallet/transfer -H 'Content-Type: application/json' -d '{"from_user":"alice","to_user":"bob","amount":60}' & done` |
 
-### 5. Generate Root Cause Analysis
-```bash
-aidbg explain B81DA2
-```
-Outputs the complete causal explanation, confidence percentage, execution chain, and verified evidence!
+Then open <http://127.0.0.1:8765>, or use `aidbg incidents` and `aidbg explain ID`.
 
-### 6. View the Proposed Safe Patch & Regression Test
-```bash
-aidbg fix B81DA2
-```
-Outputs a unified Git diff adding the missing `if user is None:` guard clause and a generated Pytest test suite!
-
-To automatically create a Git branch for the fix:
-```bash
-aidbg fix B81DA2 --branch
-```
+The last mistake raises no exception: the balance is simply wrong. aidbg records exceptions, so it cannot see this one.

@@ -6,27 +6,21 @@ Contains 5 realistic failure modes:
   3. Race condition on concurrent wallet balance deductions
   4. Illegal API state transition on refunding already refunded order
   5. Slow database query timeout
+
+Run it from this folder with: aidbg run python app.py
 """
 
 import asyncio
 import time
-from typing import Dict, Optional
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
 import aidbg
-from aidbg.agent.instrumentation import AidbgFastAPIMiddleware
-from examples.buggy_app.database import db, ConnectionPoolExhaustedError
-
-# Initialize aidbg agent with local endpoint
-aidbg.init(
-    endpoint_url="http://127.0.0.1:8765/api/v1/incidents/ingest",
-    service_name="payment-auth-service",
-    environment="production"
-)
+from database import db
 
 app = FastAPI(title="Buggy Demo Application")
-app.add_middleware(AidbgFastAPIMiddleware)
+# Optional: with it, every request has its own steps before the error
+app.add_middleware(aidbg.AidbgMiddleware)
 
 
 class LoginRequest(BaseModel):
@@ -146,7 +140,7 @@ def refund_order(order_id: str):
 async def analytics_summary():
     aidbg.add_breadcrumb("Running full unindexed table scan for analytics summary")
     start = time.time()
-    await asyncio.sleep(1.0)
+    await asyncio.sleep(1.1)
     duration = time.time() - start
     if duration >= 1.0:
         raise QueryTimeoutError(

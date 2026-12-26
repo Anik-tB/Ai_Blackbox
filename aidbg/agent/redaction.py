@@ -1,100 +1,96 @@
-"""
-Data redaction and sensitive information scrubbing.
-Guarantees that credentials, tokens, passwords, cookies, and keys are NEVER
-transmitted to backend storage or external AI providers.
-"""
+"""Removes secrets before anything leaves the watched program."""
 
 from __future__ import annotations
+
+import os
 import re
-from typing import Any, Dict, List, Set, Union
+from typing import Any
 
-REDACTED_STR = "[REDACTED]"
+REDACTED = "[REDACTED]"
 
-# Key names that should always have their values redacted
-SENSITIVE_KEY_PATTERNS = {
-    "password", "passwd", "pwd", "secret", "token", "api_key", "apikey",
-    "access_token", "refresh_token", "auth", "authorization", "cookie",
-    "session", "private_key", "privkey", "credit_card", "card_number",
-    "cvv", "ssn", "client_secret", "bearer"
+# Compared with whole words: "auth_token" has the word token, "author" does not have auth
+SECRET_WORDS = {
+    "password", "passwd", "passphrase", "passcode", "pwd", "pw", "secret", "secrets", "token", "tokens", "auth", "authorization",
+    "cookie", "cookies", "session", "sessionid", "csrf", "jwt", "bearer", "credential", "credentials", "cvv", "cvc", "ssn", "otp", "pin", "dsn",
+    "apikey", "privkey", "signature",
 }
+SECRET_PAIRS = {("api", "key"), ("private", "key"), ("access", "key"), ("secret", "key"), ("signing", "key"), ("encryption", "key"),
+                ("credit", "card"), ("card", "number"), ("connection", "string"), ("database", "url"), ("db", "url")}
+EXTRA = {w.strip().lower() for w in os.environ.get("AIDBG_REDACT", "").split(",") if w.strip()}
 
-# Regex patterns for detecting sensitive data inside strings
-REGEX_PATTERNS = [
-    # Bearer tokens
-    (re.compile(r"Bearer\s+([A-Za-z0-9\-\._~\+\/]+=*)", re.IGNORECASE), f"Bearer {REDACTED_STR}"),
-    # JWT tokens
-    (re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+"), REDACTED_STR),
-    # OpenAI / AWS key patterns
-    (re.compile(r"sk-[a-zA-Z0-9]{20,}"), REDACTED_STR),
-    (re.compile(r"AKIA[0-9A-Z]{16}"), REDACTED_STR),
-    # Basic URL query string credentials e.g. ?token=xyz
-    (re.compile(r"(?i)(password|token|secret|key|apiKey)=([^&\s]+)"), rf"\1={REDACTED_STR}"),
-    # Credit card numbers (13 to 16 digits with optional spaces or dashes)
-    (re.compile(r"\b(?:\d[ -]*?){13,16}\b"), REDACTED_STR),
+_WORDS = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
+_NAME = r"[\w-]*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|authorization)[\w-]*"
+_PATTERNS = [
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S), REDACTED),
+    (re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9\-._~+/]{6,}=*", re.I), rf"\1 {REDACTED}"),
+    (re.compile(r"\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]*"), REDACTED),
+    (re.compile(r"\b(?:sk|pk|rk)[-_][A-Za-z0-9_-]{16,}|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_\w{20,}|\bAIza[\w-]{30,}|\bxox[abprs]-[\w-]{10,}|\bglpat-[\w-]{16,}"), REDACTED),
+    # user:password@host
+    (re.compile(r"(\b[a-z][a-z0-9+.-]*://[^\s:/@]*:)[^\s@/]+(@)", re.I), rf"\1{REDACTED}\2"),
+    # "password": "x", password='x', token=x&...
+    (re.compile(rf"""(?<![\w-])(["']?{_NAME}["']?\s*(?::|=(?!=))\s*[rbuf]?)(["'])(?:\\.|(?!\2).)*\2""", re.I), rf"\1\2{REDACTED}\2"),
+    (re.compile(rf"""(?<![\w-])({_NAME}=)(?![=\s"'\[])[^\s&;,"')]+(?!\()(?=[\s&;,"')]|\Z)""", re.I), rf"\1{REDACTED}"),
 ]
+_DIGITS = re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")
+SIMPLE = {"datetime", "date", "time", "timedelta", "Decimal", "UUID", "PosixPath", "WindowsPath", "Fraction", "complex", "range"}
 
 
-def is_sensitive_key(key: str) -> bool:
-    """Check whether a dict key or variable name is sensitive."""
-    k = key.lower()
-    for pattern in SENSITIVE_KEY_PATTERNS:
-        if pattern in k:
-            return True
-    return False
+def is_secret_name(name: str) -> bool:
+    words = [w.lower() for w in _WORDS.findall(name)]
+    if any(w in SECRET_WORDS or w in EXTRA for w in words) or name.lower() in EXTRA:
+        return True
+    return any(pair in SECRET_PAIRS for pair in zip(words, words[1:]))
 
 
-def redact_string(value: str) -> str:
-    """Scrub sensitive patterns from a string."""
-    if not isinstance(value, str):
-        return value
-    res = value
-    for regex, replacement in REGEX_PATTERNS:
-        res = regex.sub(replacement, res)
-    return res
+def _card(match: re.Match) -> str:
+    """Only hides numbers with the check digit of a card, not every long number."""
+    digits = [int(c) for c in match.group() if c.isdigit()][::-1]
+    total = sum(d if i % 2 == 0 else (d * 2 - 9 if d > 4 else d * 2) for i, d in enumerate(digits))
+    return REDACTED if total % 10 == 0 and len(set(digits)) > 1 else match.group()
 
 
-def sanitize_data(data: Any, max_depth: int = 5, current_depth: int = 0) -> Any:
-    """
-    Recursively redact sensitive data from nested structures (dict, list, tuple, primitives).
-    Limits recursion depth to prevent circular references and massive payload sizes.
-    """
-    if current_depth > max_depth:
-        return "[TRUNCATED_DEPTH]"
+def clean_text(text: str, limit: int = 2000) -> str:
+    if len(text) > limit * 4:
+        text = text[: limit * 4]
+    for pattern, replacement in _PATTERNS:
+        text = pattern.sub(replacement, text)
+    text = _DIGITS.sub(_card, text)
+    return text if len(text) <= limit else text[:limit] + "... (cut)"
 
-    if data is None:
-        return None
 
-    if isinstance(data, (bool, int, float)):
-        return data
-
-    if isinstance(data, str):
-        return redact_string(data)
-
-    if isinstance(data, bytes):
-        try:
-            return redact_string(data.decode("utf-8", errors="replace"))
-        except Exception:
-            return "[BYTES]"
-
-    if isinstance(data, dict):
-        sanitized_dict: Dict[str, Any] = {}
-        for k, v in data.items():
-            key_str = str(k)
-            if is_sensitive_key(key_str):
-                sanitized_dict[key_str] = REDACTED_STR
-            else:
-                sanitized_dict[key_str] = sanitize_data(v, max_depth, current_depth + 1)
-        return sanitized_dict
-
-    if isinstance(data, (list, tuple, set)):
-        items = [sanitize_data(item, max_depth, current_depth + 1) for item in data]
-        return items if not isinstance(data, tuple) else tuple(items)
-
-    # For general arbitrary objects, capture their safe repr
-    try:
-        val_repr = repr(data)
-        if len(val_repr) > 500:
-            val_repr = val_repr[:500] + "...[TRUNCATED]"
-        return redact_string(val_repr)
-    except Exception:
-        return "[UNSERIALIZABLE]"
+def clean(value: Any, depth: int = 4, limit: int = 300) -> Any:
+    """A small copy of a value that is safe to send. It never runs code of the watched program."""
+    kind = type(value)
+    if value is None or kind is bool or kind is int or kind is float:
+        if kind is float and value != value or value in (float("inf"), float("-inf")):
+            return repr(value)
+        return value if kind is not int or -(2 ** 53) < value < 2 ** 53 else clean_text(str(value) if value.bit_length() < 4000 else "(huge number)", limit)
+    if isinstance(value, str):
+        return clean_text(str.__str__(value), limit)
+    if isinstance(value, (bytes, bytearray)):
+        return f"({len(value)} bytes)"
+    if depth <= 0:
+        return f"<{kind.__name__}>"
+    if kind.__module__ == "builtins" or isinstance(value, (dict, list, tuple)) and kind.__iter__ in (dict.__iter__, list.__iter__, tuple.__iter__):
+        if isinstance(value, dict):
+            result = {}
+            for i, (k, v) in enumerate(list(dict.items(value))):
+                if i == 40:
+                    result["..."] = f"{len(value) - 40} more"
+                    break
+                name = clean_text(k, 100) if isinstance(k, str) else str(clean(k, 1))
+                result[name] = REDACTED if isinstance(k, str) and is_secret_name(k) else clean(v, depth - 1, limit)
+            return result
+        if isinstance(value, (list, tuple, set, frozenset)):
+            items = [clean(v, depth - 1, limit) for _, v in zip(range(20), value)]
+            return items + ([f"... {len(value) - 20} more"] if len(value) > 20 else [])
+    if kind.__name__ in SIMPLE and kind.__module__.split(".")[0] in ("datetime", "decimal", "uuid", "pathlib", "fractions", "builtins"):
+        return clean_text(str(value), limit)
+    if isinstance(value, BaseException):
+        return f"<{kind.__name__}>"
+    # The repr of a foreign object can be slow, load data or show secrets, so read its plain fields instead
+    fields = getattr(value, "__dict__", None)
+    if type(fields) is dict and fields and depth > 1:
+        shown = {k: v for k, v in list(fields.items())[:12] if isinstance(k, str) and not k.startswith("_")}
+        return {"<type>": kind.__name__, **clean(shown, depth - 2, limit)} if shown else f"<{kind.__name__}>"
+    return f"<{kind.__name__}>"

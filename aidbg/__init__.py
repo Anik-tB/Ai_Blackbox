@@ -1,11 +1,11 @@
+"""aidbg: records why a program failed.
+
+This package and aidbg.agent only use the standard library, because they are
+loaded into the program that is watched and must not disturb its packages.
 """
-aidbg - AI Black Box Debugger
-Collect evidence -> reconstruct execution -> identify probable root cause -> explain it clearly -> suggest a safe fix.
-"""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
-from aidbg.agent.collector import init, capture_exception, observe
-from aidbg.agent.context import set_tag, add_breadcrumb
+from aidbg.agent.collector import AidbgMiddleware, add_breadcrumb, capture_exception, init, observe, set_tag
 
-__all__ = ["init", "capture_exception", "observe", "set_tag", "add_breadcrumb"]
+__all__ = ["AidbgMiddleware", "add_breadcrumb", "capture_exception", "init", "observe", "set_tag"]

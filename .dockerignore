@@ -1,0 +1,5 @@
+.venv
+.git
+.aidbg
+**/__pycache__
+tests
